@@ -75,6 +75,18 @@ export type RefinementSummary = {
     | "disabled";
 };
 
+/**
+ * Public URL paths to the on-disk content.html / css/page.css files,
+ * along with metadata about where they were written. Surfaced in the
+ * UI so the user can copy the absolute URL into the Reader Workbench's
+ * "Page path" field.
+ */
+export type SavedPage = {
+  contentUrlPath: string; // e.g. "/generated/my-book/page_1/content.html"
+  cssUrlPath: string; // e.g. "/generated/my-book/page_1/css/page.css"
+  basePath: string; // e.g. "/generated/my-book/page_1"
+};
+
 export type AnalyzeResponse = {
   imageWidth: number;
   imageHeight: number;
@@ -87,4 +99,6 @@ export type AnalyzeResponse = {
   grounding?: GroundingSummary;
   /** Optional refinement-loop summary (visual-diff verification). */
   refinement?: RefinementSummary;
+  /** Where this page's content.html lives on the local dev server. */
+  saved?: SavedPage;
 };

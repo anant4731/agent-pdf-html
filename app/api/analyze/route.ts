@@ -13,6 +13,7 @@ import {
   reportPdf,
   formatPositionalText,
   suggestWebFonts,
+  renderPdfPage,
 } from "@/lib/pdf";
 import {
   measureDesignTokens,
@@ -21,11 +22,13 @@ import {
 import { renderHtmlToPng } from "@/lib/render";
 import { pixelDiff } from "@/lib/diff";
 import { buildFullDocument } from "@/lib/document";
+import { saveGeneratedPage } from "@/lib/save";
 import type {
   AnalyzedComponent,
   AnalyzeResponse,
   RefinementIteration,
   RefinementSummary,
+  SavedPage,
 } from "@/lib/types";
 
 // Run on Node runtime — sharp + pdfjs are not edge-compatible.
@@ -73,15 +76,17 @@ export async function POST(req: Request) {
 
   try {
     const form = await req.formData();
-    const imageFile = form.get("image");
+    const imageFile = form.get("image"); // optional now
     const pdfFile = form.get("pdf");
+    // Page number from the form is 1-based to match what users see in
+    // PDF viewers; we convert to 0-based for internal use.
+    const rawPage = form.get("pageIndex") ?? form.get("page");
+    const requestedPageIndex = Math.max(
+      0,
+      (parseInt(String(rawPage ?? "1"), 10) || 1) - 1
+    );
+    const renderScale = clampFloat(process.env.PDF_RENDER_SCALE, 2, 1, 4);
 
-    if (!(imageFile instanceof File)) {
-      return NextResponse.json(
-        { error: "Missing 'image' file in request" },
-        { status: 400 }
-      );
-    }
     if (!(pdfFile instanceof File)) {
       return NextResponse.json(
         { error: "Missing 'pdf' file in request" },
@@ -89,23 +94,69 @@ export async function POST(req: Request) {
       );
     }
     console.log(
-      `[analyze] received pdf=${pdfFile.size}B image=${imageFile.size}B`
+      `[analyze] received pdf=${pdfFile.size}B image=${
+        imageFile instanceof File ? imageFile.size + "B" : "(none — will render)"
+      } pageIndex=${requestedPageIndex}`
     );
 
-    // 1. Read raw bytes.
-    const [imageBytes, pdfBytes] = await Promise.all([
-      imageFile.arrayBuffer(),
-      pdfFile.arrayBuffer(),
-    ]);
+    // 1. Read raw bytes. Image is optional now — if the user didn't
+    //    upload one, we'll render the chosen PDF page ourselves.
+    const pdfBytes = await pdfFile.arrayBuffer();
+    let imageBytes: ArrayBuffer | null = null;
+    let renderedFromPdf = false;
+    // Authoritative page count from the rendering call. `reportPdf` also
+    // returns a count, but it walks every page (text + fonts + image
+    // metadata) and has a 20s overall timeout — for big multi-page PDFs
+    // it sometimes times out and returns 0, which then makes the client
+    // think the PDF is single-page. The page renderer is much cheaper
+    // and gives us a reliable numPages.
+    let pdfPageCountFromRender: number | null = null;
+    if (imageFile instanceof File) {
+      imageBytes = await imageFile.arrayBuffer();
+    } else {
+      const rendered = await renderPdfPage(
+        pdfBytes,
+        requestedPageIndex,
+        renderScale
+      );
+      if (!rendered) {
+        return NextResponse.json(
+          {
+            error:
+              "Could not render the PDF page server-side. Make sure @napi-rs/canvas installed correctly, or attach an 'image' file to bypass rendering.",
+          },
+          { status: 500 }
+        );
+      }
+      imageBytes = rendered.png.buffer.slice(
+        rendered.png.byteOffset,
+        rendered.png.byteOffset + rendered.png.byteLength
+      ) as ArrayBuffer;
+      renderedFromPdf = true;
+      pdfPageCountFromRender = rendered.pageCount;
+      step(
+        `rendered PDF page ${rendered.pageNumber}/${rendered.pageCount} at scale ${rendered.scale.toFixed(2)} → ${rendered.width}x${rendered.height} (${rendered.png.byteLength}B PNG)`,
+        started
+      );
+    }
     step("read uploads", started);
 
     // 2. Normalize the image first so we know its real dimensions; then
     //    extract a rich PDF report (positional text + fonts + embedded
-    //    image counts) and pick the page that best matches the upload.
+    //    image counts) and pick the page that matches.
     const source = await loadImageFromBytes(imageBytes);
     step(`image loaded ${source.width}x${source.height}`, started);
 
     const pdfReport = await reportPdf(pdfBytes, source.width, source.height);
+    // When we rendered the page ourselves, we know exactly which page
+    // it was — override the heuristic match so downstream code uses
+    // the same one for positional text / fonts / image counts.
+    if (renderedFromPdf) {
+      pdfReport.matchedPageIndex = Math.max(
+        0,
+        Math.min(requestedPageIndex, pdfReport.pages.length - 1)
+      );
+    }
     const matchedPage =
       pdfReport.pages[pdfReport.matchedPageIndex] ??
       pdfReport.pages[0] ??
@@ -444,6 +495,33 @@ export async function POST(req: Request) {
     // never worked, bestPage is still the initial unifiedPage.
     if (bestPage) unifiedPage = bestPage;
 
+    // 10. Persist the best HTML+CSS to disk so the Reader Workbench can
+    //     load it via http://<host>/generated/<run>/page_<n>/content.html
+    //     (Next.js serves anything under /public statically).
+    let saved: SavedPage | undefined;
+    if (unifiedPage) {
+      try {
+        const runId = pdfFile.name || "run";
+        const result = await saveGeneratedPage({
+          runId,
+          pageNumber: requestedPageIndex + 1,
+          html: unifiedPage.html,
+          css: unifiedPage.css,
+        });
+        saved = {
+          contentUrlPath: result.contentUrlPath,
+          cssUrlPath: result.cssUrlPath,
+          basePath: result.basePath,
+        };
+        step(`saved on-disk page to ${result.diskDir}`, started);
+        console.log(
+          `[analyze] saved → ${result.contentUrlPath} (paste into Reader Workbench)`
+        );
+      } catch (err) {
+        console.warn("[analyze] saveGeneratedPage failed (non-fatal):", err);
+      }
+    }
+
     const refinement: RefinementSummary = {
       enabled: MAX_REFINE > 0,
       iterations: refineIterations,
@@ -465,15 +543,21 @@ export async function POST(req: Request) {
         paletteHex: tokensPerComponent.palette.map((p) => p.hex),
         suggestedFontStacks,
         matchedPageNumber: matchedPage?.pageNumber ?? 0,
-        pdfPageCount: pdfReport.pageCount,
+        // Authoritative count comes from the render call (always reliable);
+        // fall back to reportPdf only if we didn't render (e.g. user
+        // attached an explicit image and skipped server-side rendering).
+        pdfPageCount: pdfPageCountFromRender ?? pdfReport.pageCount,
         embeddedImageCount,
         hasTextLayer: !!matchedPage?.hasTextLayer,
         imageTokensReplaced,
       },
       refinement,
+      saved,
     };
 
-    console.log(`[analyze] done in ${Date.now() - started}ms`);
+    console.log(
+      `[analyze] done in ${Date.now() - started}ms. response pdfPageCount=${payload.grounding?.pdfPageCount}, matched=${payload.grounding?.matchedPageNumber}`
+    );
     return NextResponse.json(payload);
   } catch (err) {
     console.error("[analyze] fatal error:", err);

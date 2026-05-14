@@ -1,4 +1,26 @@
 import Anthropic from "@anthropic-ai/sdk";
+import {
+  mockComponents,
+  mockDelay,
+  mockRefinement,
+  mockUnifiedPage,
+} from "./mock";
+
+/**
+ * Dev-mode flag — when MOCK_AI=true in .env.local, every Anthropic API
+ * call below short-circuits to canned data from lib/mock.ts. Lets you
+ * iterate on UI / pipeline without spending real credits.
+ *
+ * Logged once at module load so you can see in the server console
+ * whether mock mode is active.
+ */
+const MOCK_AI =
+  process.env.MOCK_AI === "true" || process.env.MOCK_AI === "1";
+if (MOCK_AI) {
+  console.log(
+    "[claude] MOCK_AI is ENABLED — Anthropic API calls will return canned data."
+  );
+}
 
 /**
  * Bounding box in absolute pixel coordinates of the source image.
@@ -121,6 +143,16 @@ export async function analyzeLayout(params: {
     paletteSummary,
     embeddedImageCount,
   } = params;
+
+  // MOCK mode short-circuit — return canned components without an API call.
+  if (MOCK_AI) {
+    console.log(
+      `[claude] MOCK_AI: returning fake components for ${imageWidth}x${imageHeight} image`
+    );
+    await mockDelay(400);
+    return mockComponents(imageWidth, imageHeight);
+  }
+
   const client = getClient();
 
   const systemPrompt = `You are a senior front-end engineer doing structural
@@ -465,6 +497,16 @@ export async function generateUnifiedPage(params: {
     paletteSummary,
     suggestedFontStacks,
   } = params;
+
+  // MOCK mode short-circuit — return the canned HTML/CSS fixture.
+  if (MOCK_AI) {
+    console.log(
+      `[claude] MOCK_AI: returning canned unified page (${components.length} components ignored)`
+    );
+    await mockDelay(800);
+    return mockUnifiedPage(components);
+  }
+
   const client = getClient();
 
   const systemPrompt = `You are a world-class front-end engineer who specializes
@@ -916,6 +958,18 @@ export async function refineUnifiedPage(params: {
     paletteSummary,
     suggestedFontStacks,
   } = params;
+
+  // MOCK mode short-circuit — return the previous page unchanged. The
+  // verification loop still runs (puppeteer render + diff) so the diff
+  // UI can be exercised, but no API call is made.
+  if (MOCK_AI) {
+    console.log(
+      `[claude] MOCK_AI: returning unchanged code for refinement pass #${iteration} (prior score ${(previousScore * 100).toFixed(2)}%)`
+    );
+    await mockDelay(500);
+    return mockRefinement(previous, iteration);
+  }
+
   const client = getClient();
 
   const systemPrompt = `You are refining HTML+CSS that you produced in a

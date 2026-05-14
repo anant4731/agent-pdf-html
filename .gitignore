@@ -2,6 +2,10 @@ node_modules
 .next
 out
 dist
+
+# Generated content (written by lib/save.ts when a page is analyzed).
+# Files are served at /generated/<run>/page_<n>/ for the Reader Workbench.
+public/generated
 .env
 .env.local
 .env.development.local

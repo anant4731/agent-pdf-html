@@ -1,15 +1,17 @@
 import { Studio } from "@/components/Studio";
+import { WorkbenchLauncher } from "@/components/WorkbenchLauncher";
 
 export default function Home() {
   return (
     <main className="min-h-screen">
       <header className="hero-grain">
         <div className="mx-auto max-w-6xl px-6 pt-20 pb-14">
-          <div className="flex items-center gap-2 mb-7">
+          <div className="flex items-center justify-between flex-wrap gap-3 mb-7">
             <span className="chip">
               <span className="dot" />
               PDF → Responsive HTML · Page Agent
             </span>
+            <WorkbenchLauncher />
           </div>
           <h1 className="text-[2.5rem] md:text-[3.25rem] font-semibold tracking-[-0.02em] text-textPrimary max-w-3xl leading-[1.05]">
             Turn a PDF screenshot into one

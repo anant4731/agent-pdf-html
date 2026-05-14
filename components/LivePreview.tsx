@@ -8,6 +8,14 @@ type Props = {
   fallbackHeight?: number;
   /** Hard cap on how tall the iframe can grow. */
   maxHeight?: number;
+  /**
+   * Browser-style zoom factor (1.0 = 100%). Applied via the iframe's
+   * documentElement.style.zoom — that's what Chrome's Ctrl+/Ctrl- does
+   * internally: content gets visually bigger AND layout reflows at the
+   * new effective viewport (unlike CSS transform: scale, which makes
+   * things bigger without reflowing).
+   */
+  zoom?: number;
 };
 
 /**
@@ -21,6 +29,7 @@ export function LivePreview({
   doc,
   fallbackHeight = 480,
   maxHeight = 4200,
+  zoom = 1,
 }: Props) {
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const [height, setHeight] = useState<number>(fallbackHeight);
@@ -82,6 +91,39 @@ export function LivePreview({
     return () => obs.disconnect();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [doc]);
+
+  // Apply browser-style zoom to the iframe's inner document. The `zoom`
+  // CSS property reflows content at the new effective viewport size
+  // (Chrome / Safari / Edge behaviour). We re-apply on every change to
+  // either the zoom level or the document itself.
+  useEffect(() => {
+    const frame = iframeRef.current;
+    if (!frame) return;
+    let cancelled = false;
+    function apply() {
+      if (cancelled) return;
+      const f = iframeRef.current;
+      try {
+        const innerDoc = f?.contentDocument;
+        if (!innerDoc?.documentElement) return;
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        (innerDoc.documentElement.style as any).zoom = String(zoom);
+        setTimeout(measure, 30);
+        setTimeout(measure, 200);
+      } catch {
+        /* cross-origin, ignore */
+      }
+    }
+    // Apply once immediately (covers re-renders without a load event),
+    // and again after onLoad has fired so we cover the first-paint case.
+    apply();
+    const t = setTimeout(apply, 80);
+    return () => {
+      cancelled = true;
+      clearTimeout(t);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [zoom, doc]);
 
   return (
     <iframe

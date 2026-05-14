@@ -21,10 +21,65 @@ let _pdfjs: Promise<AnyPdfJs> | null = null;
 async function loadPdfJs(): Promise<AnyPdfJs> {
   if (!_pdfjs) {
     _pdfjs = (async () => {
+      // Polyfill the DOM globals pdfjs's canvas renderer expects BEFORE
+      // we import pdfjs itself. pdfjs prints "Cannot polyfill X" at
+      // load time if these are missing and then throws ReferenceError
+      // mid-render. We load @napi-rs/canvas first so we can give pdfjs
+      // matching globals from the very start.
+      await installCanvasGlobals();
+
       const mod = await import("pdfjs-dist/legacy/build/pdf.mjs");
-      // Disable the worker — pdfjs has a fake-worker fallback that runs
-      // inline on the main thread, which is what we want under Node.
-      mod.GlobalWorkerOptions.workerSrc = "";
+      // pdfjs v4 always requires a worker. Under Node we don't spawn a
+      // real Web Worker; pdfjs has a "fake worker" code path that runs
+      // worker logic on the main thread, but it still needs to load
+      // the worker module. We do that with a side-effect import, then
+      // (defensively) point GlobalWorkerOptions.workerSrc at the resolved
+      // file path via Node's fs layout. createRequire(import.meta.url)
+      // can't be trusted here because pdfjs is bundled by Next's webpack
+      // and import.meta.url then refers to a webpack chunk URL.
+      if (!mod.GlobalWorkerOptions.workerSrc) {
+        // Side-effect import: evaluates pdf.worker.mjs and installs the
+        // worker globals pdfjs's fake-worker fallback looks for.
+        try {
+          // @ts-expect-error - worker module has no bundled types
+          await import("pdfjs-dist/legacy/build/pdf.worker.mjs");
+        } catch (err) {
+          console.warn(
+            "[pdf] side-effect import of pdf.worker.mjs failed:",
+            err
+          );
+        }
+        // Belt-and-braces: also set workerSrc to an absolute filesystem
+        // path so anything that re-checks it (e.g. a future getDocument
+        // call after this module is re-evaluated) still works.
+        try {
+          const path = await import("path");
+          const fs = await import("fs");
+          const candidates = [
+            // Standard layout (most installs)
+            path.resolve(
+              process.cwd(),
+              "node_modules/pdfjs-dist/legacy/build/pdf.worker.mjs"
+            ),
+            // Monorepo / hoisted layout
+            path.resolve(
+              process.cwd(),
+              "../node_modules/pdfjs-dist/legacy/build/pdf.worker.mjs"
+            ),
+          ];
+          const workerPath = candidates.find((p) => fs.existsSync(p));
+          if (workerPath) {
+            mod.GlobalWorkerOptions.workerSrc = workerPath;
+            console.log(`[pdf] worker registered at ${workerPath}`);
+          } else {
+            console.warn(
+              "[pdf] could not locate pdf.worker.mjs on disk; relying on side-effect import only"
+            );
+          }
+        } catch (err) {
+          console.warn("[pdf] worker path resolution failed:", err);
+        }
+      }
       return mod;
     })();
   }
@@ -90,8 +145,16 @@ export async function reportPdf(
     (async (): Promise<PdfReport> => {
       try {
         const pdfjs = await loadPdfJs();
+        // IMPORTANT: clone the buffer before handing it to pdfjs. pdfjs
+        // marks the data buffer as "transferable" when it sends it to
+        // the worker, which detaches the original ArrayBuffer in the
+        // caller. If the same `bytes` is then reused for another pdfjs
+        // call (e.g. renderPdfPage + reportPdf back-to-back from the
+        // same route), the second call sees a detached buffer and
+        // throws. A fresh copy guarantees each call owns its data.
+        const dataCopy = new Uint8Array(bytes.slice(0));
         const loadingTask = pdfjs.getDocument({
-          data: new Uint8Array(bytes),
+          data: dataCopy,
           // Don't fetch standard fonts from a CDN under Node.
           useSystemFonts: false,
           disableFontFace: true,
@@ -310,6 +373,311 @@ function pickPageForImage(
 export async function extractPdfText(bytes: ArrayBuffer): Promise<string> {
   const report = await reportPdf(bytes);
   return report.pages.map((p) => p.text).join("\n\n").trim();
+}
+
+/**
+ * Canvas factory adaptor between pdfjs-dist and @napi-rs/canvas.
+ *
+ * pdfjs v4 takes `CanvasFactory` as a class (which it instantiates
+ * internally with no args), not an instance. That means we can't keep
+ * the createCanvas reference on the factory itself — it has to live
+ * at module scope. We populate it lazily the first time someone calls
+ * `renderPdfPage` and reuse it after that.
+ */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+let _createCanvas: ((w: number, h: number) => any) | null = null;
+
+/**
+ * Install the DOM globals pdfjs's canvas renderer expects. pdfjs touches
+ * `Path2D`, `DOMMatrix`, `ImageData`, `DOMPoint`, `DOMRect` as bare
+ * identifiers at render time; if they aren't on globalThis we get
+ * `ReferenceError: Path2D is not defined` mid-render. @napi-rs/canvas
+ * ships Path2D + ImageData; we supply minimal in-house shims for
+ * DOMMatrix / DOMPoint / DOMRect since @napi-rs/canvas v1 omits them.
+ *
+ * Safe to call repeatedly — each global is only set if currently
+ * undefined.
+ */
+let _globalsInstalled = false;
+async function installCanvasGlobals(): Promise<void> {
+  if (_globalsInstalled) return;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const canvasMod: any = await import("@napi-rs/canvas");
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const g = globalThis as any;
+
+  const direct: Array<[string, unknown]> = [
+    ["Path2D", canvasMod.Path2D],
+    ["ImageData", canvasMod.ImageData],
+  ];
+  for (const [name, impl] of direct) {
+    if (impl && typeof g[name] === "undefined") {
+      g[name] = impl;
+    }
+  }
+
+  // Minimal 2D DOMMatrix shim — only the surface pdfjs's canvas
+  // renderer uses (a/b/c/d/e/f accessors, multiply, translate, scale,
+  // invertSelf-ish behaviour). Sufficient to keep pdfjs happy when
+  // @napi-rs/canvas doesn't supply a real one.
+  if (typeof g.DOMMatrix === "undefined") {
+    class DOMMatrixShim {
+      a = 1;
+      b = 0;
+      c = 0;
+      d = 1;
+      e = 0;
+      f = 0;
+      constructor(init?: number[] | string) {
+        if (Array.isArray(init) && init.length >= 6) {
+          this.a = init[0];
+          this.b = init[1];
+          this.c = init[2];
+          this.d = init[3];
+          this.e = init[4];
+          this.f = init[5];
+        }
+      }
+      multiply(o: DOMMatrixShim): DOMMatrixShim {
+        const r = new DOMMatrixShim();
+        r.a = this.a * o.a + this.c * o.b;
+        r.b = this.b * o.a + this.d * o.b;
+        r.c = this.a * o.c + this.c * o.d;
+        r.d = this.b * o.c + this.d * o.d;
+        r.e = this.a * o.e + this.c * o.f + this.e;
+        r.f = this.b * o.e + this.d * o.f + this.f;
+        return r;
+      }
+      translate(tx: number, ty: number): DOMMatrixShim {
+        const r = new DOMMatrixShim([this.a, this.b, this.c, this.d, this.e, this.f]);
+        r.e = this.a * tx + this.c * ty + this.e;
+        r.f = this.b * tx + this.d * ty + this.f;
+        return r;
+      }
+      scale(sx: number, sy?: number): DOMMatrixShim {
+        const _sy = sy ?? sx;
+        const r = new DOMMatrixShim([this.a, this.b, this.c, this.d, this.e, this.f]);
+        r.a *= sx;
+        r.b *= sx;
+        r.c *= _sy;
+        r.d *= _sy;
+        return r;
+      }
+      inverse(): DOMMatrixShim {
+        const det = this.a * this.d - this.b * this.c;
+        const r = new DOMMatrixShim();
+        if (det === 0) return r;
+        r.a = this.d / det;
+        r.b = -this.b / det;
+        r.c = -this.c / det;
+        r.d = this.a / det;
+        r.e = (this.c * this.f - this.d * this.e) / det;
+        r.f = (this.b * this.e - this.a * this.f) / det;
+        return r;
+      }
+      get is2D() {
+        return true;
+      }
+      get isIdentity() {
+        return (
+          this.a === 1 &&
+          this.b === 0 &&
+          this.c === 0 &&
+          this.d === 1 &&
+          this.e === 0 &&
+          this.f === 0
+        );
+      }
+    }
+    g.DOMMatrix = DOMMatrixShim;
+  }
+  if (typeof g.DOMPoint === "undefined") {
+    g.DOMPoint = class DOMPointShim {
+      x: number;
+      y: number;
+      z: number;
+      w: number;
+      constructor(x = 0, y = 0, z = 0, w = 1) {
+        this.x = x;
+        this.y = y;
+        this.z = z;
+        this.w = w;
+      }
+    };
+  }
+  if (typeof g.DOMRect === "undefined") {
+    g.DOMRect = class DOMRectShim {
+      x: number;
+      y: number;
+      width: number;
+      height: number;
+      constructor(x = 0, y = 0, width = 0, height = 0) {
+        this.x = x;
+        this.y = y;
+        this.width = width;
+        this.height = height;
+      }
+      get top() {
+        return this.y;
+      }
+      get left() {
+        return this.x;
+      }
+      get right() {
+        return this.x + this.width;
+      }
+      get bottom() {
+        return this.y + this.height;
+      }
+    };
+  }
+  _globalsInstalled = true;
+  console.log("[pdf] installed canvas DOM globals (Path2D, DOMMatrix, …)");
+}
+
+async function ensureCanvasFactory(): Promise<void> {
+  if (_createCanvas) return;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const canvasMod: any = await import("@napi-rs/canvas");
+  _createCanvas = canvasMod.createCanvas;
+  await installCanvasGlobals();
+}
+
+class NodeCanvasFactory {
+  create(width: number, height: number) {
+    if (!_createCanvas) {
+      throw new Error(
+        "NodeCanvasFactory: @napi-rs/canvas not initialised — call ensureCanvasFactory() first"
+      );
+    }
+    const canvas = _createCanvas(width, height);
+    return { canvas, context: canvas.getContext("2d") };
+  }
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  reset(canvasAndContext: any, width: number, height: number) {
+    canvasAndContext.canvas.width = width;
+    canvasAndContext.canvas.height = height;
+  }
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  destroy(canvasAndContext: any) {
+    if (canvasAndContext.canvas) {
+      canvasAndContext.canvas.width = 0;
+      canvasAndContext.canvas.height = 0;
+    }
+    canvasAndContext.canvas = null;
+    canvasAndContext.context = null;
+  }
+}
+
+export type RenderedPage = {
+  /** PNG bytes of the rendered page. */
+  png: Buffer;
+  /** Rendered width in pixels (= pdfPageWidth * scale, rounded). */
+  width: number;
+  /** Rendered height in pixels. */
+  height: number;
+  /** 1-based page number that was rendered. */
+  pageNumber: number;
+  /** Effective render scale used (may differ from requested if clamped). */
+  scale: number;
+  /** Total pages in the PDF (so the UI can show "page X of Y"). */
+  pageCount: number;
+};
+
+/**
+ * Render a specific page of a PDF to a PNG buffer using pdfjs-dist +
+ * @napi-rs/canvas. Returns null on failure (e.g. corrupted PDF, missing
+ * native canvas binary). The caller can treat null as "fall back to
+ * requiring an image upload."
+ *
+ * `scale` controls render DPI: scale=1 yields the page's natural pt-size
+ * (1 pt = 1 px in pdfjs), scale=2 yields 2x for crisp text. The result
+ * is also clamped to a 2200px long edge so we don't blow up memory on
+ * giant pages.
+ */
+export async function renderPdfPage(
+  bytes: ArrayBuffer,
+  pageIndex = 0,
+  scale = 2
+): Promise<RenderedPage | null> {
+  return await withTimeout(
+    (async (): Promise<RenderedPage | null> => {
+      try {
+        const pdfjs = await loadPdfJs();
+        await ensureCanvasFactory();
+
+        // Defensive copy of the input buffer — pdfjs may transfer the
+        // underlying ArrayBuffer to its worker, detaching the caller's
+        // copy. See the matching note in reportPdf for context.
+        const dataCopy = new Uint8Array(bytes.slice(0));
+        const loadingTask = pdfjs.getDocument({
+          data: dataCopy,
+          useSystemFonts: false,
+          disableFontFace: true,
+          isEvalSupported: false,
+          stopAtErrors: false,
+          // pdfjs v4 takes a CLASS here, not an instance. It news up the
+          // factory itself when it needs a canvas. The class has zero
+          // constructor args and looks up the createCanvas function from
+          // module-level state we just populated.
+          CanvasFactory: NodeCanvasFactory,
+        });
+        const doc = await loadingTask.promise;
+        const pageCount: number = doc.numPages;
+        const safeIndex = Math.max(0, Math.min(pageIndex, pageCount - 1));
+        const pageNumber = safeIndex + 1;
+
+        const page = await doc.getPage(pageNumber);
+
+        // Clamp the scale so neither dimension exceeds ~2200px on the
+        // long edge; loadImageFromBytes will further cap at 1600.
+        const base = page.getViewport({ scale: 1 });
+        const longEdge = Math.max(base.width, base.height);
+        const maxAllowedScale = 2200 / longEdge;
+        const effectiveScale = Math.max(
+          1,
+          Math.min(scale, Math.max(1, maxAllowedScale))
+        );
+        const viewport = page.getViewport({ scale: effectiveScale });
+
+        const factory = new NodeCanvasFactory();
+        const cac = factory.create(viewport.width, viewport.height);
+        // Paint white background — many PDFs assume a white canvas and
+        // pdfjs's default is transparent.
+        cac.context.fillStyle = "#ffffff";
+        cac.context.fillRect(0, 0, viewport.width, viewport.height);
+
+        await page.render({
+          canvasContext: cac.context,
+          viewport,
+        }).promise;
+
+        const png: Buffer = cac.canvas.toBuffer("image/png");
+
+        try {
+          factory.destroy(cac);
+          await doc.cleanup();
+          await doc.destroy();
+        } catch {
+          /* best-effort cleanup */
+        }
+
+        return {
+          png,
+          width: Math.round(viewport.width),
+          height: Math.round(viewport.height),
+          pageNumber,
+          scale: effectiveScale,
+          pageCount,
+        };
+      } catch (err) {
+        console.warn("[pdf] renderPdfPage failed:", err);
+        return null;
+      }
+    })(),
+    30_000,
+    null
+  );
 }
 
 /**

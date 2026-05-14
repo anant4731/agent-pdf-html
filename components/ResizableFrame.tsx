@@ -11,6 +11,12 @@ const PRESETS = [
   { label: "Desktop", width: 1280 },
 ] as const;
 
+// Mirror Chrome's zoom menu. Min/max picked to stay useful for accessibility
+// without making the page collapse to a single column at every viewport.
+const ZOOM_STEPS = [0.5, 0.67, 0.75, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2] as const;
+const ZOOM_MIN = ZOOM_STEPS[0];
+const ZOOM_MAX = ZOOM_STEPS[ZOOM_STEPS.length - 1];
+
 type Props = {
   doc: string;
 };
@@ -28,6 +34,21 @@ export function ResizableFrame({ doc }: Props) {
   const [hostWidth, setHostWidth] = useState<number>(0);
   const [width, setWidth] = useState<number>(1024);
   const [dragging, setDragging] = useState<null | "left" | "right">(null);
+  const [zoom, setZoom] = useState<number>(1);
+
+  function bumpZoom(direction: 1 | -1) {
+    setZoom((curr) => {
+      const idx = ZOOM_STEPS.reduce(
+        (best, z, i) =>
+          Math.abs(z - curr) < Math.abs(ZOOM_STEPS[best] - curr) ? i : best,
+        0
+      );
+      const next = ZOOM_STEPS[Math.max(0, Math.min(ZOOM_STEPS.length - 1, idx + direction))];
+      return next;
+    });
+  }
+  const canZoomOut = zoom > ZOOM_MIN + 1e-6;
+  const canZoomIn = zoom < ZOOM_MAX - 1e-6;
 
   const dragStateRef = useRef<{
     startX: number;
@@ -145,7 +166,43 @@ export function ResizableFrame({ doc }: Props) {
         </div>
 
         <div className="flex items-center gap-2 text-xs text-textSecondary tabular-nums">
-          <span className="hidden sm:inline">Drag handles or pick a preset to test reflow.</span>
+          {/* Browser-style zoom controls. Apply to the iframe's inner
+              documentElement.style.zoom — content reflows at the new
+              effective viewport, mirroring Ctrl+/Ctrl- in Chrome. */}
+          <div className="flex items-center gap-0.5 rounded-lg bg-surfaceAlt border border-border p-0.5">
+            <button
+              type="button"
+              className="tab-btn text-base px-2 disabled:opacity-30"
+              onClick={() => bumpZoom(-1)}
+              disabled={!canZoomOut}
+              aria-label="Zoom out"
+              title="Zoom out"
+            >
+              −
+            </button>
+            <button
+              type="button"
+              className={`tab-btn font-mono ${
+                Math.abs(zoom - 1) < 1e-6 ? "" : "active"
+              }`}
+              onClick={() => setZoom(1)}
+              aria-label="Reset zoom to 100%"
+              title="Reset zoom to 100%"
+            >
+              {Math.round(zoom * 100)}%
+            </button>
+            <button
+              type="button"
+              className="tab-btn text-base px-2 disabled:opacity-30"
+              onClick={() => bumpZoom(1)}
+              disabled={!canZoomIn}
+              aria-label="Zoom in"
+              title="Zoom in"
+            >
+              +
+            </button>
+          </div>
+          <span className="hidden sm:inline">Drag handles or pick a preset.</span>
           <span className="font-mono text-textPrimary font-semibold rounded-md bg-surfaceAlt border border-border px-2.5 py-1">
             {Math.round(width)}px
           </span>
@@ -225,6 +282,7 @@ export function ResizableFrame({ doc }: Props) {
               doc={doc}
               fallbackHeight={760}
               maxHeight={4200}
+              zoom={zoom}
             />
           </div>
         </div>

@@ -23,7 +23,10 @@ const PALETTE = [
 ];
 
 export function ResultsView({ result }: Props) {
-  const [showRefs, setShowRefs] = useState<boolean>(true);
+  // Detected-sections / reference material starts collapsed — most users
+  // only need the unified output. Toggle to see the per-component crops
+  // and the annotated overlay.
+  const [showRefs, setShowRefs] = useState<boolean>(false);
 
   return (
     <div className="flex flex-col gap-6">
