@@ -390,7 +390,17 @@ function SavedUrlBanner({ urlPath }: { urlPath: string }) {
 
   useEffect(() => {
     if (typeof window === "undefined") return;
-    setAbsoluteUrl(`${window.location.origin}${urlPath}`);
+    const origin = window.location.origin;
+    // ngrok's free tier injects a "You are about to visit" interstitial
+    // HTML page on first cross-origin fetch — that page has no CORS
+    // headers, so the Workbench's fetch fails with a misleading "missing
+    // Access-Control-Allow-Origin" error. Adding this query param tells
+    // ngrok to skip the warning and serve our content directly.
+    const isNgrok = /\.ngrok-(free\.)?(dev|app)$|\.ngrok\.io$/.test(
+      new URL(origin).hostname
+    );
+    const suffix = isNgrok ? "?ngrok-skip-browser-warning=true" : "";
+    setAbsoluteUrl(`${origin}${urlPath}${suffix}`);
   }, [urlPath]);
 
   async function copy() {
